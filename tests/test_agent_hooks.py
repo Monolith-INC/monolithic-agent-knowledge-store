@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -82,7 +83,7 @@ class AgentHooksTest(unittest.TestCase):
             code, gate_blocked = run_cli("gate", "--project", str(project), "--session", "s1", "--action", "edit", "--target", "deploy")
             self.assertEqual(code, 2, gate_blocked)
             self.assertEqual(gate_blocked["decision"], "block")
-            self.assertIn("query.py find", gate_blocked["suggested_command"])
+            self.assertEqual(shlex.split(gate_blocked["suggested_command"])[:3], [sys.executable, str(QUERY_PY), "find"])
 
             # Running an actual task find satisfies the gate for s1 (even on zero hits, never loops)
             code, _ = run_cli("find", "--project", str(project), "--session", "s1", "Cloud Run")
