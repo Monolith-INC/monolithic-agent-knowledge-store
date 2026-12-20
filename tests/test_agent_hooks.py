@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,16 @@ def run_cli(*args: str) -> tuple[int, dict]:
 
 
 class AgentHooksTest(unittest.TestCase):
+    def test_orient_suggests_existing_query_script_when_staged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / "app"
+            project.mkdir()
+            run_cli("setup", "--project", str(project))
+            code, orient = run_cli("orient", "--project", str(project))
+            self.assertEqual(code, 0)
+            self.assertIn(str(QUERY_PY), orient["query_command"])
+            self.assertNotIn(".monolithic-agent-knowledge-store/bin/maks", orient["reminder"])
+
     def test_orient_inject_gate_and_session_end_lifecycle(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             project = Path(tmp) / "app"
@@ -72,7 +83,7 @@ class AgentHooksTest(unittest.TestCase):
             code, gate_blocked = run_cli("gate", "--project", str(project), "--session", "s1", "--action", "edit", "--target", "deploy")
             self.assertEqual(code, 2, gate_blocked)
             self.assertEqual(gate_blocked["decision"], "block")
-            self.assertIn("query.py find", gate_blocked["suggested_command"])
+            self.assertEqual(shlex.split(gate_blocked["suggested_command"])[:3], [sys.executable, str(QUERY_PY), "find"])
 
             # Running an actual task find satisfies the gate for s1 (even on zero hits, never loops)
             code, _ = run_cli("find", "--project", str(project), "--session", "s1", "Cloud Run")

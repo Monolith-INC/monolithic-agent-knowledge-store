@@ -35,9 +35,27 @@ curl -fsSL https://github.com/Monolith-INC/monolithic-agent-knowledge-store/rele
   | bash -s -- --dest /absolute/path/to/your-app
 ```
 
-Optional flags: `--target claude|cursor|codex|all-agents`, `--root <visible-dir>`, `--language <lang>`, `--local-only`, `--uninstall`.
+Optional flags: `--target claude|cursor|codex|all-agents`, `--root <visible-dir>`, `--language <lang>`, `--local-only`, `--hooks-only`, `--launcher <absolute-path>`, `--uninstall`.
 
-Pin a release with `MAKS_VERSION=v0.4.1`. Offline installs can set `MAKS_RELEASE_ZIP=/path/to/monolithic-agent-knowledge-store-*.zip`.
+Pin a release with `MAKS_VERSION=v0.4.2`. Offline installs can set `MAKS_RELEASE_ZIP=/path/to/monolithic-agent-knowledge-store-*.zip`.
+
+### Manage hooks separately
+
+For a project with the MAKS runtime already installed, use the installer to install, repair, or upgrade the selected host's hooks without reinstalling the runtime or skills:
+
+```bash
+bash scripts/install.sh --dest /absolute/path/to/your-app --target codex --hooks-only
+```
+
+The default launcher is `.monolithic-agent-knowledge-store/bin/maks`. To use a different installed MAKS launcher inside the project, pass `--launcher /absolute/path/to/your-app/path/to/maks` with `--hooks-only`. It must exist and be executable when installing hooks. Use the same option when removing those hooks; removal also works if the launcher has since been removed.
+
+Use `claude`, `cursor`, or `all-agents` in place of `codex` as needed. To remove only the selected host's MAKS hooks, add `--uninstall`:
+
+```bash
+bash scripts/install.sh --dest /absolute/path/to/your-app --target codex --hooks-only --uninstall
+```
+
+Hook execution depends on host support and project trust settings; installing hooks does not grant trust. Existing malformed JSON, duplicate keys, non-finite numbers, invalid hook entries, symbolic links or special files at configuration paths are rejected before writing. Codex configuration using conflicting inline TOML tables is also rejected so it can be resolved before retrying. Hooks-only installation includes the Codex Stop curation reminder.
 
 ### Requirements
 

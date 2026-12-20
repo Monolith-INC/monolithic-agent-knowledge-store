@@ -13,6 +13,8 @@ STORE_ROOT="Project_Knowledge"
 LANGUAGE="en"
 LOCAL_ONLY="false"
 UNINSTALL="false"
+HOOKS_ONLY="false"
+LAUNCHER=""
 VERSION="${MAKS_VERSION:-latest}"
 RELEASE_ZIP="${MAKS_RELEASE_ZIP:-}"
 PYTHON_BIN="${MAKS_PYTHON:-}"
@@ -37,6 +39,8 @@ Options:
   --language <lang>     Documentation language for guide & glossary (default: en)
   --local-only          Keep store local via .gitignore instead of Git tracking
   --uninstall           Remove installed plugin copy, host skill links, and MAKS hooks from --dest
+  --hooks-only          Manage only hooks; combine with --uninstall to remove them
+  --launcher <path>     Absolute project-local MAKS launcher path for hooks
   -h, --help            Show this help
 
 Environment variables:
@@ -54,10 +58,17 @@ while [[ $# -gt 0 ]]; do
     --language) LANGUAGE="$2"; shift 2 ;;
     --local-only) LOCAL_ONLY="true"; shift ;;
     --uninstall) UNINSTALL="true"; shift ;;
+    --hooks-only) HOOKS_ONLY="true"; shift ;;
+    --launcher) LAUNCHER="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+if [[ -n "$LAUNCHER" && "$HOOKS_ONLY" != "true" ]]; then
+  echo "Error: --launcher requires --hooks-only." >&2
+  exit 2
+fi
 
 find_python312() {
   if [[ -n "$PYTHON_BIN" ]]; then
@@ -108,53 +119,123 @@ wire_targets() {
 manage_hooks() {
   local mode="$1"
   local py_exec="$2"
-  "$py_exec" - "$mode" "$DEST" "$TARGET" <<'PYEOF'
-import json, sys
+  "$py_exec" - "$mode" "$DEST" "$TARGET" "$LAUNCHER" "$HOOKS_ONLY" <<'PYEOF'
+import copy, json, math, os, shlex, stat, sys, tempfile, tomllib
 from pathlib import Path
 
-mode, dest_str, target = sys.argv[1], sys.argv[2], sys.argv[3]
+mode, dest_str, target, launcher, hooks_only = sys.argv[1:]
 dest = Path(dest_str)
 marker = ".monolithic-agent-knowledge-store/bin/maks"
-cmd_bin = str(dest / ".monolithic-agent-knowledge-store" / "bin" / "maks")
+launcher_path = Path(launcher) if launcher else dest / marker
+cmd_bin = shlex.quote(str(launcher_path))
 
 def is_maks_entry(entry: object) -> bool:
     if not isinstance(entry, dict):
         return False
-    if isinstance(entry.get("command"), str) and marker in entry["command"]:
-        return True
-    hooks = entry.get("hooks")
-    if isinstance(hooks, list):
-        return any(isinstance(h, dict) and isinstance(h.get("command"), str) and marker in h["command"] for h in hooks)
-    return False
+    try:
+        parts = shlex.split(entry.get("command", ""))
+    except (ValueError, TypeError):
+        return False
+    return (len(parts) >= 2 and (parts[0] == str(launcher_path) or (not launcher and (parts[0] == marker or parts[0].endswith("/" + marker))))
+            and parts[1:] in (["orient"], ["inject"], ["gate"], ["gate", "--action", "shell"], ["session-end"]))
+
+def filter_entry(entry: dict) -> dict | None:
+    if "hooks" not in entry:
+        return None if is_maks_entry(entry) else entry
+    remaining = [hook for hook in entry["hooks"] if not is_maks_entry(hook)]
+    return {**entry, "hooks": remaining} if remaining or not entry["hooks"] else None
+
+def check_config_path(path: Path) -> None:
+    for candidate in (path.parent, path):
+        try:
+            info = candidate.lstat()
+        except FileNotFoundError:
+            continue
+        expected = stat.S_ISDIR(info.st_mode) if candidate == path.parent else stat.S_ISREG(info.st_mode)
+        if not expected:
+            raise ValueError(f"Config path must be a real directory or regular file: {candidate}")
+
+def unique_object(pairs: list) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+def invalid_constant(value: str) -> None:
+    raise ValueError(f"Invalid JSON number: {value}")
+
+def finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"Invalid JSON number: {value}")
+    return number
 
 def load_json(path: Path) -> dict:
-    if not path.is_file():
+    check_config_path(path)
+    if not path.exists() and not path.is_symlink():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object, parse_constant=invalid_constant, parse_float=finite_float)
+    except (OSError, UnicodeError, ValueError) as error:
+        raise ValueError(f"Cannot read valid JSON from {path}: {error}") from error
+    if not isinstance(data, dict) or not isinstance(data.get("hooks", {}), dict):
+        raise ValueError(f"Expected an object with an optional hooks object in {path}")
+    for event, groups in data.get("hooks", {}).items():
+        if not isinstance(groups, list) or any(not isinstance(group, dict) for group in groups):
+            raise ValueError(f"Expected an array of hook objects for {event} in {path}")
+        for group in groups:
+            if "matcher" in group and not isinstance(group["matcher"], str):
+                raise ValueError(f"Expected a string matcher for {event} in {path}")
+            if "hooks" in group:
+                leaves = group["hooks"]
+                if not isinstance(leaves, list) or any(not isinstance(hook, dict) or not isinstance(hook.get("type"), str) or ("command" in hook and not isinstance(hook["command"], str)) or (hook.get("type") == "command" and not isinstance(hook.get("command"), str)) or (hook.get("type") in ("prompt", "agent") and not isinstance(hook.get("prompt"), str)) for hook in leaves):
+                    raise ValueError(f"Expected valid hook objects for {event} in {path}")
+            elif not isinstance(group.get("command"), str):
+                raise ValueError(f"Expected a hook group or command for {event} in {path}")
+    return data
 
 def save_json(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
-    tmp.replace(path)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=path.parent, delete=False) as output:
+        tmp = Path(output.name)
+        try:
+            json.dump(data, output, indent=2)
+            output.write("\n")
+            if path.exists():
+                os.chmod(tmp, path.stat().st_mode & 0o777)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 def update_claude_like(path: Path, include_stop: bool) -> None:
     data = load_json(path)
+    original = copy.deepcopy(data)
     hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
     events = {
         "SessionStart": {"matcher": "", "hooks": [{"type": "command", "command": f"{cmd_bin} orient"}]},
         "UserPromptSubmit": {"matcher": "", "hooks": [{"type": "command", "command": f"{cmd_bin} inject"}]},
-        "PreToolUse": {"matcher": "Read|Edit|Write|MultiEdit|Bash|Grep|Glob", "hooks": [{"type": "command", "command": f"{cmd_bin} gate"}]},
+        "PreToolUse": {"matcher": "Read|Edit|Write|MultiEdit|apply_patch|Bash|Grep|Glob", "hooks": [{"type": "command", "command": f"{cmd_bin} gate"}]},
     }
     if include_stop:
         events["Stop"] = {"matcher": "", "hooks": [{"type": "command", "command": f"{cmd_bin} session-end"}]}
     for ev, spec in events.items():
-        current = [e for e in (hooks.get(ev) if isinstance(hooks.get(ev), list) else []) if not is_maks_entry(e)]
-        if mode == "install":
+        entries = hooks.get(ev, [])
+        current = []
+        inserted = False
+        for entry in entries:
+            group = filter_entry(entry)
+            if group is not None:
+                current.append(group)
+            elif mode == "install" and not inserted:
+                current.append(spec)
+                inserted = True
+        if mode == "install" and not inserted:
             current.append(spec)
         if current:
             hooks[ev] = current
@@ -164,11 +245,12 @@ def update_claude_like(path: Path, include_stop: bool) -> None:
         data["hooks"] = hooks
     elif "hooks" in data:
         del data["hooks"]
-    if mode == "install" or path.is_file():
+    if not mode.startswith("check") and (mode == "install" or path.is_file()) and data != original:
         save_json(path, data)
 
 def update_cursor(path: Path) -> None:
     data = load_json(path)
+    original = copy.deepcopy(data)
     hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
     events = {
         "beforeSubmitPrompt": {"command": f"{cmd_bin} inject"},
@@ -176,8 +258,17 @@ def update_cursor(path: Path) -> None:
         "stop": {"command": f"{cmd_bin} session-end"},
     }
     for ev, spec in events.items():
-        current = [e for e in (hooks.get(ev) if isinstance(hooks.get(ev), list) else []) if not is_maks_entry(e)]
-        if mode == "install":
+        entries = hooks.get(ev, [])
+        current = []
+        inserted = False
+        for entry in entries:
+            group = filter_entry(entry)
+            if group is not None:
+                current.append(group)
+            elif mode == "install" and not inserted:
+                current.append(spec)
+                inserted = True
+        if mode == "install" and not inserted:
             current.append(spec)
         if current:
             hooks[ev] = current
@@ -189,15 +280,54 @@ def update_cursor(path: Path) -> None:
         data["hooks"] = hooks
     elif "hooks" in data:
         del data["hooks"]
-    if mode == "install" or path.is_file():
+    if not mode.startswith("check") and (mode == "install" or path.is_file()) and data != original:
         save_json(path, data)
 
-if target in ("claude", "all-agents"):
-    update_claude_like(dest / ".claude" / "settings.local.json", include_stop=True)
-if target in ("codex", "all-agents"):
-    update_claude_like(dest / ".codex" / "hooks.json", include_stop=False)
-if target in ("cursor", "all-agents"):
-    update_cursor(dest / ".cursor" / "hooks.json")
+try:
+    if not launcher_path.is_absolute() or not launcher_path.resolve().is_relative_to(dest.resolve()):
+        raise ValueError("--launcher must be an absolute path inside the target project")
+    if hooks_only == "true" and mode in ("install", "check-install") and (not launcher_path.is_file() or not os.access(launcher_path, os.X_OK)):
+        raise ValueError(f"MAKS launcher is missing or not executable: {launcher_path}")
+    if target not in ("claude", "codex", "cursor", "all-agents"):
+        raise ValueError(f"Invalid --target: {target}")
+    paths = []
+    if target in ("claude", "all-agents"):
+        paths.append(dest / ".claude" / "settings.local.json")
+    if target in ("codex", "all-agents"):
+        paths.append(dest / ".codex" / "hooks.json")
+        toml_path = dest / ".codex" / "config.toml"
+        check_config_path(toml_path)
+        if toml_path.exists():
+            try:
+                with toml_path.open("rb") as source:
+                    toml = tomllib.load(source)
+            except (OSError, ValueError) as error:
+                raise ValueError(f"Cannot read valid TOML from {toml_path}: {error}") from error
+            if "hooks" in toml:
+                # Inline hooks cannot be edited losslessly by the standard library.
+                # Refuse mixed representations on install and owned inline hooks on removal.
+                def contains_owned(value):
+                    if isinstance(value, dict):
+                        return is_maks_entry(value) or any(contains_owned(v) for v in value.values())
+                    if isinstance(value, list):
+                        return any(contains_owned(v) for v in value)
+                    return False
+                if mode in ("install", "check-install") or contains_owned(toml["hooks"]):
+                    raise ValueError(f"{toml_path} contains inline hooks; reconcile them before managing MAKS hooks")
+    if target in ("cursor", "all-agents"):
+        paths.append(dest / ".cursor" / "hooks.json")
+    # Validate every target before the first write.
+    for path in paths:
+        load_json(path)
+    if target in ("claude", "all-agents"):
+        update_claude_like(dest / ".claude" / "settings.local.json", include_stop=True)
+    if target in ("codex", "all-agents"):
+        update_claude_like(dest / ".codex" / "hooks.json", include_stop=hooks_only == "true")
+    if target in ("cursor", "all-agents"):
+        update_cursor(dest / ".cursor" / "hooks.json")
+except (OSError, UnicodeError, ValueError) as error:
+    print(f"Error: {error}", file=sys.stderr)
+    sys.exit(1)
 PYEOF
 }
 
@@ -207,6 +337,12 @@ PY="$(find_python312)" || {
 }
 
 if [[ "$UNINSTALL" == "true" ]]; then
+  manage_hooks check-uninstall "$PY"
+  if [[ "$HOOKS_ONLY" == "true" ]]; then
+    manage_hooks uninstall "$PY"
+    echo "Removed MAKS hooks from ${DEST} (target=${TARGET})."
+    exit 0
+  fi
   for skill_root in $(wire_targets); do
     for skill in "${ALL_SKILLS[@]}"; do
       rm -rf "${DEST}/${skill_root}/${skill}"
@@ -215,6 +351,13 @@ if [[ "$UNINSTALL" == "true" ]]; then
   manage_hooks uninstall "$PY"
   rm -rf "$INSTALL_DIR"
   echo "Uninstalled monolithic-agent-knowledge-store from ${DEST} (project knowledge data preserved)."
+  exit 0
+fi
+
+manage_hooks check-install "$PY"
+if [[ "$HOOKS_ONLY" == "true" ]]; then
+  manage_hooks install "$PY"
+  echo "Installed MAKS hooks into ${DEST} (target=${TARGET}). Review and trust hooks in the host if required."
   exit 0
 fi
 
