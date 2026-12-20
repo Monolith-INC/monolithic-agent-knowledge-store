@@ -185,7 +185,7 @@ class HooksOnlyTest(unittest.TestCase):
         self.assertEqual(snapshot(self.project), before)
 
     def test_invalid_json_is_refused_and_bytes_preserved(self) -> None:
-        for content in ('{"hooks":', '[]', '{"hooks": []}', '{"hooks":{"PreToolUse": {}}}', '{"hooks":{"PreToolUse":[{"hooks": "bad"}]}}'):
+        for content in ('{"hooks":', '[]', '{"hooks": []}', '{"hooks":{"PreToolUse": {}}}', '{"hooks":{"PreToolUse":[{"hooks": "bad"}]}}', '{"a":1,"a":2}', '{"a":NaN}', '{"a":1e999}', '{"hooks":{"Stop":[{"matcher":42,"hooks":[]}]}}', '{"hooks":{"Stop":[{"hooks":[{"type":"prompt","prompt":3}]}]}}', '{"hooks":{"PreToolUse":[{}]}}', '{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":42}]}]}}'):
             with self.subTest(content=content):
                 path = put(self.project, HOSTS["claude"], content)
                 before = snapshot(self.project)
@@ -194,6 +194,54 @@ class HooksOnlyTest(unittest.TestCase):
                 self.assertIn(str(path), result.stdout + result.stderr)
                 self.assertEqual(path.read_text(encoding="utf-8"), content)
                 self.assertEqual(snapshot(self.project), before)
+
+    def test_other_supported_hook_types_are_preserved(self) -> None:
+        prompt = {"matcher": "", "hooks": [{"type": "prompt", "prompt": "Review this result"}]}
+        path = put(self.project, HOSTS["claude"], json.dumps({"hooks": {"Stop": [prompt]}}))
+        self.run_ok("claude")
+        self.assertIn(prompt, json.loads(path.read_text())["hooks"]["Stop"])
+        self.run_ok("claude", "--uninstall")
+        self.assertEqual(json.loads(path.read_text())["hooks"]["Stop"], [prompt])
+
+    def test_symlink_and_special_config_paths_refused_before_all_writes(self) -> None:
+        for name in (HOSTS["cursor"], ".codex/config.toml"):
+            with self.subTest(name=name):
+                path = self.project / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                outside = self.project / "outside"
+                outside.write_text("{}" if name.endswith("json") else "model = 'keep'", encoding="utf-8")
+                path.symlink_to(outside)
+                result = run_install(self.project, "all-agents")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((self.project / HOSTS["claude"]).exists())
+                self.assertTrue(path.is_symlink())
+                path.unlink()
+        path = self.project / HOSTS["cursor"]
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(path)
+            result = run_install(self.project, "all-agents")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((self.project / HOSTS["claude"]).exists())
+            path.unlink()
+        directory = self.project / ".cursor"
+        directory.rmdir()
+        directory.symlink_to(self.project / ".claude", target_is_directory=True)
+        result = run_install(self.project, "all-agents")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.project / HOSTS["claude"]).exists())
+
+    def test_codex_stop_and_group_order_with_selected_launcher(self) -> None:
+        launcher = put(self.project, ".upf-tools/bin/maks", "#!/bin/sh\nexit 0\n")
+        launcher.chmod(0o755)
+        import shlex
+        owned = {"matcher": "", "hooks": [{"type": "command", "command": f"{shlex.quote(str(launcher))} session-end"}]}
+        user = {"matcher": "", "hooks": [{"type": "command", "command": "echo user"}]}
+        old = {"matcher": "", "hooks": [{"type": "command", "command": f"/old/{MARKER} session-end"}]}
+        path = put(self.project, HOSTS["codex"], json.dumps({"hooks": {"Stop": [owned, user, old]}}))
+        self.run_ok("codex", "--launcher", str(launcher))
+        self.assertEqual(json.loads(path.read_text())["hooks"]["Stop"], [owned, user, old])
+        self.run_ok("codex", "--launcher", str(launcher), "--uninstall")
+        self.assertEqual(json.loads(path.read_text())["hooks"]["Stop"], [user, old])
 
     def test_invalid_or_inline_hook_toml_is_refused_without_changes(self) -> None:
         for content in ('[projects.\n', '[hooks]\nPreToolUse = []\n'):

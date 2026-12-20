@@ -55,7 +55,7 @@ Use `claude`, `cursor`, or `all-agents` in place of `codex` as needed. To remove
 bash scripts/install.sh --dest /absolute/path/to/your-app --target codex --hooks-only --uninstall
 ```
 
-Hook execution depends on host support and project trust settings; installing hooks does not grant trust. Codex configuration using conflicting inline TOML tables is rejected with an error so it can be resolved before retrying.
+Hook execution depends on host support and project trust settings; installing hooks does not grant trust. Existing malformed JSON, duplicate keys, non-finite numbers, invalid hook entries, symbolic links or special files at configuration paths are rejected before writing. Codex configuration using conflicting inline TOML tables is also rejected so it can be resolved before retrying. Hooks-only installation includes the Codex Stop curation reminder.
 
 ### Requirements
 

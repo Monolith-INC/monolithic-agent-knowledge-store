@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shlex
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -17,7 +19,7 @@ from .retrieval import SUPPORT_UNIT_IDS, open_store
 DEFAULT_INJECT_MAX_CHARS = 1200
 DEFAULT_INJECT_DEADLINE_MS = 800
 DEFAULT_REMINDER = (
-    "Run your own task-specific `.monolithic-agent-knowledge-store/bin/maks find` or `fetch` "
+    "Run your own task-specific knowledge store `find` or `fetch` "
     "before broad project reads, edits, architectural decisions, or project answers."
 )
 
@@ -78,7 +80,7 @@ def _cli_prefix(project_root: Path) -> str:
     installed_query = project_root / ".monolithic-agent-knowledge-store" / "scripts" / "query.py"
     if installed_query.is_file():
         return "python3.12 .monolithic-agent-knowledge-store/scripts/query.py"
-    return "python3.12 scripts/query.py"
+    return f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve().parent.parent / 'query.py'))}"
 
 
 def _read_session_state(path: Path) -> dict[str, Any]:

@@ -120,7 +120,7 @@ manage_hooks() {
   local mode="$1"
   local py_exec="$2"
   "$py_exec" - "$mode" "$DEST" "$TARGET" "$LAUNCHER" "$HOOKS_ONLY" <<'PYEOF'
-import copy, json, os, shlex, sys, tempfile, tomllib
+import copy, json, math, os, shlex, stat, sys, tempfile, tomllib
 from pathlib import Path
 
 mode, dest_str, target, launcher, hooks_only = sys.argv[1:]
@@ -136,7 +136,7 @@ def is_maks_entry(entry: object) -> bool:
         parts = shlex.split(entry.get("command", ""))
     except (ValueError, TypeError):
         return False
-    return (len(parts) >= 2 and (parts[0] == str(launcher_path) or parts[0] == marker or parts[0].endswith("/" + marker))
+    return (len(parts) >= 2 and (parts[0] == str(launcher_path) or (not launcher and (parts[0] == marker or parts[0].endswith("/" + marker))))
             and parts[1:] in (["orient"], ["inject"], ["gate"], ["gate", "--action", "shell"], ["session-end"]))
 
 def filter_entry(entry: dict) -> dict | None:
@@ -145,11 +145,39 @@ def filter_entry(entry: dict) -> dict | None:
     remaining = [hook for hook in entry["hooks"] if not is_maks_entry(hook)]
     return {**entry, "hooks": remaining} if remaining or not entry["hooks"] else None
 
+def check_config_path(path: Path) -> None:
+    for candidate in (path.parent, path):
+        try:
+            info = candidate.lstat()
+        except FileNotFoundError:
+            continue
+        expected = stat.S_ISDIR(info.st_mode) if candidate == path.parent else stat.S_ISREG(info.st_mode)
+        if not expected:
+            raise ValueError(f"Config path must be a real directory or regular file: {candidate}")
+
+def unique_object(pairs: list) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+def invalid_constant(value: str) -> None:
+    raise ValueError(f"Invalid JSON number: {value}")
+
+def finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"Invalid JSON number: {value}")
+    return number
+
 def load_json(path: Path) -> dict:
+    check_config_path(path)
     if not path.exists() and not path.is_symlink():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object, parse_constant=invalid_constant, parse_float=finite_float)
     except (OSError, UnicodeError, ValueError) as error:
         raise ValueError(f"Cannot read valid JSON from {path}: {error}") from error
     if not isinstance(data, dict) or not isinstance(data.get("hooks", {}), dict):
@@ -158,8 +186,14 @@ def load_json(path: Path) -> dict:
         if not isinstance(groups, list) or any(not isinstance(group, dict) for group in groups):
             raise ValueError(f"Expected an array of hook objects for {event} in {path}")
         for group in groups:
-            if "hooks" in group and (not isinstance(group["hooks"], list) or any(not isinstance(hook, dict) for hook in group["hooks"])):
-                raise ValueError(f"Expected an array of hook objects for {event} in {path}")
+            if "matcher" in group and not isinstance(group["matcher"], str):
+                raise ValueError(f"Expected a string matcher for {event} in {path}")
+            if "hooks" in group:
+                leaves = group["hooks"]
+                if not isinstance(leaves, list) or any(not isinstance(hook, dict) or not isinstance(hook.get("type"), str) or ("command" in hook and not isinstance(hook["command"], str)) or (hook.get("type") == "command" and not isinstance(hook.get("command"), str)) or (hook.get("type") in ("prompt", "agent") and not isinstance(hook.get("prompt"), str)) for hook in leaves):
+                    raise ValueError(f"Expected valid hook objects for {event} in {path}")
+            elif not isinstance(group.get("command"), str):
+                raise ValueError(f"Expected a hook group or command for {event} in {path}")
     return data
 
 def save_json(path: Path, data: dict) -> None:
@@ -191,8 +225,17 @@ def update_claude_like(path: Path, include_stop: bool) -> None:
     if include_stop:
         events["Stop"] = {"matcher": "", "hooks": [{"type": "command", "command": f"{cmd_bin} session-end"}]}
     for ev, spec in events.items():
-        current = [group for entry in hooks.get(ev, []) if (group := filter_entry(entry)) is not None]
-        if mode == "install":
+        entries = hooks.get(ev, [])
+        current = []
+        inserted = False
+        for entry in entries:
+            group = filter_entry(entry)
+            if group is not None:
+                current.append(group)
+            elif mode == "install" and not inserted:
+                current.append(spec)
+                inserted = True
+        if mode == "install" and not inserted:
             current.append(spec)
         if current:
             hooks[ev] = current
@@ -215,8 +258,17 @@ def update_cursor(path: Path) -> None:
         "stop": {"command": f"{cmd_bin} session-end"},
     }
     for ev, spec in events.items():
-        current = [group for entry in hooks.get(ev, []) if (group := filter_entry(entry)) is not None]
-        if mode == "install":
+        entries = hooks.get(ev, [])
+        current = []
+        inserted = False
+        for entry in entries:
+            group = filter_entry(entry)
+            if group is not None:
+                current.append(group)
+            elif mode == "install" and not inserted:
+                current.append(spec)
+                inserted = True
+        if mode == "install" and not inserted:
             current.append(spec)
         if current:
             hooks[ev] = current
@@ -244,7 +296,8 @@ try:
     if target in ("codex", "all-agents"):
         paths.append(dest / ".codex" / "hooks.json")
         toml_path = dest / ".codex" / "config.toml"
-        if toml_path.exists() or toml_path.is_symlink():
+        check_config_path(toml_path)
+        if toml_path.exists():
             try:
                 with toml_path.open("rb") as source:
                     toml = tomllib.load(source)
@@ -269,7 +322,7 @@ try:
     if target in ("claude", "all-agents"):
         update_claude_like(dest / ".claude" / "settings.local.json", include_stop=True)
     if target in ("codex", "all-agents"):
-        update_claude_like(dest / ".codex" / "hooks.json", include_stop=False)
+        update_claude_like(dest / ".codex" / "hooks.json", include_stop=hooks_only == "true")
     if target in ("cursor", "all-agents"):
         update_cursor(dest / ".cursor" / "hooks.json")
 except (OSError, UnicodeError, ValueError) as error:

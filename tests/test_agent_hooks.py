@@ -19,6 +19,16 @@ def run_cli(*args: str) -> tuple[int, dict]:
 
 
 class AgentHooksTest(unittest.TestCase):
+    def test_orient_suggests_existing_query_script_when_staged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / "app"
+            project.mkdir()
+            run_cli("setup", "--project", str(project))
+            code, orient = run_cli("orient", "--project", str(project))
+            self.assertEqual(code, 0)
+            self.assertIn(str(QUERY_PY), orient["query_command"])
+            self.assertNotIn(".monolithic-agent-knowledge-store/bin/maks", orient["reminder"])
+
     def test_orient_inject_gate_and_session_end_lifecycle(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             project = Path(tmp) / "app"
