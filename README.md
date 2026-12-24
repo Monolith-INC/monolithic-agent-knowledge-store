@@ -37,7 +37,7 @@ curl -fsSL https://github.com/Monolith-INC/monolithic-agent-knowledge-store/rele
 
 Optional flags: `--target claude|cursor|codex|all-agents`, `--root <visible-dir>`, `--language <lang>`, `--local-only`, `--hooks-only`, `--launcher <absolute-path>`, `--uninstall`.
 
-Pin a release with `MAKS_VERSION=v0.4.2`. Offline installs can set `MAKS_RELEASE_ZIP=/path/to/monolithic-agent-knowledge-store-*.zip`.
+Pin a release with `MAKS_VERSION=v0.4.3`. Offline installs can set `MAKS_RELEASE_ZIP=/path/to/monolithic-agent-knowledge-store-*.zip`.
 
 ### Manage hooks separately
 
@@ -55,7 +55,7 @@ Use `claude`, `cursor`, or `all-agents` in place of `codex` as needed. To remove
 bash scripts/install.sh --dest /absolute/path/to/your-app --target codex --hooks-only --uninstall
 ```
 
-Hook execution depends on host support and project trust settings; installing hooks does not grant trust. Existing malformed JSON, duplicate keys, non-finite numbers, invalid hook entries, symbolic links or special files at configuration paths are rejected before writing. Codex configuration using conflicting inline TOML tables is also rejected so it can be resolved before retrying. Hooks-only installation includes the Codex Stop curation reminder.
+Hook execution depends on host support and project trust settings; installing hooks does not grant trust. Existing malformed JSON, duplicate keys, non-finite numbers, invalid hook entries, symbolic links or special files at configuration paths are rejected before writing. For Codex hooks-only setup, MAKS uses the existing single representation: JSON when no inline hook table is present; otherwise it appends its marked groups to config.toml and validates the complete parsed result. Repeated installation is a no-op; removal deletes only the exact marked groups and preserves unrelated TOML bytes. Competing JSON/TOML registries, unsupported inline structures, and edited or unproven MAKS blocks are refused without changes. Hooks-only installation includes the Codex Stop curation reminder.
 
 ### Requirements
 

@@ -213,10 +213,7 @@ def save_json(path: Path, data: dict) -> None:
     finally:
         tmp.unlink(missing_ok=True)
 
-def update_claude_like(path: Path, include_stop: bool) -> None:
-    data = load_json(path)
-    original = copy.deepcopy(data)
-    hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
+def claude_like_events(include_stop: bool) -> dict:
     events = {
         "SessionStart": {"matcher": "", "hooks": [{"type": "command", "command": f"{cmd_bin} orient"}]},
         "UserPromptSubmit": {"matcher": "", "hooks": [{"type": "command", "command": f"{cmd_bin} inject"}]},
@@ -224,7 +221,13 @@ def update_claude_like(path: Path, include_stop: bool) -> None:
     }
     if include_stop:
         events["Stop"] = {"matcher": "", "hooks": [{"type": "command", "command": f"{cmd_bin} session-end"}]}
-    for ev, spec in events.items():
+    return events
+
+def update_claude_like(path: Path, include_stop: bool) -> None:
+    data = load_json(path)
+    original = copy.deepcopy(data)
+    hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
+    for ev, spec in claude_like_events(include_stop).items():
         entries = hooks.get(ev, [])
         current = []
         inserted = False
@@ -247,6 +250,77 @@ def update_claude_like(path: Path, include_stop: bool) -> None:
         del data["hooks"]
     if not mode.startswith("check") and (mode == "install" or path.is_file()) and data != original:
         save_json(path, data)
+
+def update_inline_codex(path: Path, include_stop: bool) -> None:
+    # Append/remove only our exact recorded block. The TOML parser validates that
+    # the resulting document differs semantically only by the intended groups.
+    # Unmarked, edited, duplicated or unsupported inline structures are preserved.
+    check_config_path(path)
+    original = path.read_bytes()
+    try:
+        text = original.decode("utf-8")
+        parsed = tomllib.loads(text)
+    except (ValueError, UnicodeError) as error:
+        raise ValueError(f"Cannot read valid TOML from {path}: {error}") from error
+    hooks = parsed.get("hooks")
+    if not isinstance(hooks, dict) or any(
+        not isinstance(groups, list) or any(not isinstance(group, dict) or not isinstance(group.get("hooks", []), list) or any(not isinstance(item, dict) for item in group.get("hooks", [])) for group in groups)
+        for groups in hooks.values()
+    ):
+        raise ValueError(f"Invalid inline hooks in {path}; preserve and reconcile")
+    events = claude_like_events(include_stop)
+    quote = lambda value: json.dumps(value, ensure_ascii=False)
+    begin = "\n# BEGIN MAKS managed hooks\n"
+    end = "# END MAKS managed hooks\n"
+    block = begin + "".join(
+        f"[[hooks.{event}]]\nmatcher = {quote(spec['matcher'])}\n[[hooks.{event}.hooks]]\ntype = \"command\"\ncommand = {quote(spec['hooks'][0]['command'])}\n"
+        for event, spec in events.items()
+    ) + end
+    marker_present = "BEGIN MAKS managed hooks" in text or "END MAKS managed hooks" in text
+    marked = text.count(block) == 1 and text.count("BEGIN MAKS managed hooks") == 1 and text.count("END MAKS managed hooks") == 1
+    owned = [(event, group) for event, entries in hooks.items() for group in entries
+             if is_maks_entry(group) or any(is_maks_entry(item) for item in group.get("hooks", []))]
+    expected_owned = [(event, spec) for event, spec in events.items()]
+    if (marker_present and not marked) or (marked and (len(owned) != len(expected_owned) or any(owned.count(item) != 1 for item in expected_owned))) or (not marked and owned):
+        raise ValueError(f"Unproven or edited MAKS inline hook in {path}; preserve and reconcile")
+    installing = mode in ("install", "check-install")
+    if installing == marked:
+        return
+    expected = copy.deepcopy(parsed)
+    desired = expected["hooks"]
+    if installing:
+        for event, spec in events.items():
+            desired.setdefault(event, []).append(spec)
+        candidate = text + block
+    else:
+        for event, spec in events.items():
+            desired[event].remove(spec)
+            if not desired[event]:
+                del desired[event]
+        candidate = text.replace(block, "", 1)
+    try:
+        parsed_candidate = tomllib.loads(candidate)
+        # When the final managed group is removed, an empty hook registry and
+        # an omitted hook table are equivalent; no other setting may change.
+        if not installing and not expected.get("hooks", {}) and not parsed_candidate.get("hooks", {}):
+            expected = {key: value for key, value in expected.items() if key != "hooks"}
+            parsed_candidate = {key: value for key, value in parsed_candidate.items() if key != "hooks"}
+        if parsed_candidate != expected:
+            raise ValueError("unrelated TOML values would change")
+    except ValueError as error:
+        raise ValueError(f"Cannot edit inline hooks losslessly in {path}: {error}") from error
+    if mode.startswith("check"):
+        return
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
+        tmp = Path(output.name)
+        output.write(candidate.encode("utf-8"))
+    try:
+        os.chmod(tmp, path.stat().st_mode & 0o777)
+        if path.read_bytes() != original:
+            raise ValueError(f"Configuration changed while planning {path}")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 def update_cursor(path: Path) -> None:
     data = load_json(path)
@@ -291,6 +365,7 @@ try:
     if target not in ("claude", "codex", "cursor", "all-agents"):
         raise ValueError(f"Invalid --target: {target}")
     paths = []
+    codex_inline = False
     if target in ("claude", "all-agents"):
         paths.append(dest / ".claude" / "settings.local.json")
     if target in ("codex", "all-agents"):
@@ -304,16 +379,15 @@ try:
             except (OSError, ValueError) as error:
                 raise ValueError(f"Cannot read valid TOML from {toml_path}: {error}") from error
             if "hooks" in toml:
-                # Inline hooks cannot be edited losslessly by the standard library.
-                # Refuse mixed representations on install and owned inline hooks on removal.
-                def contains_owned(value):
-                    if isinstance(value, dict):
-                        return is_maks_entry(value) or any(contains_owned(v) for v in value.values())
-                    if isinstance(value, list):
-                        return any(contains_owned(v) for v in value)
-                    return False
-                if mode in ("install", "check-install") or contains_owned(toml["hooks"]):
-                    raise ValueError(f"{toml_path} contains inline hooks; reconcile them before managing MAKS hooks")
+                if paths[-1].exists() or paths[-1].is_symlink():
+                    raise ValueError(f"{toml_path} competes with {paths[-1]}; reconcile before managing MAKS hooks")
+                if hooks_only != "true":
+                    raise ValueError(f"{toml_path} contains inline hooks; use --hooks-only with a project-local launcher")
+                codex_inline = True
+                paths.pop()
+                # Validate the lossless inline edit before any target is written.
+                if mode.startswith("check"):
+                    update_inline_codex(toml_path, include_stop=True)
     if target in ("cursor", "all-agents"):
         paths.append(dest / ".cursor" / "hooks.json")
     # Validate every target before the first write.
@@ -322,7 +396,11 @@ try:
     if target in ("claude", "all-agents"):
         update_claude_like(dest / ".claude" / "settings.local.json", include_stop=True)
     if target in ("codex", "all-agents"):
-        update_claude_like(dest / ".codex" / "hooks.json", include_stop=hooks_only == "true")
+        if codex_inline:
+            if not mode.startswith("check"):
+                update_inline_codex(toml_path, include_stop=True)
+        else:
+            update_claude_like(dest / ".codex" / "hooks.json", include_stop=hooks_only == "true")
     if target in ("cursor", "all-agents"):
         update_cursor(dest / ".cursor" / "hooks.json")
 except (OSError, UnicodeError, ValueError) as error:
