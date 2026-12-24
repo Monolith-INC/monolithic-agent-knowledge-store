@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -242,6 +243,53 @@ class HooksOnlyTest(unittest.TestCase):
         self.assertEqual(json.loads(path.read_text())["hooks"]["Stop"], [owned, user, old])
         self.run_ok("codex", "--launcher", str(launcher), "--uninstall")
         self.assertEqual(json.loads(path.read_text())["hooks"]["Stop"], [user, old])
+
+    def test_review_first_inline_toml_is_preserved_and_owner_lifecycle_converges(self) -> None:
+        original = 'model = "example"\n# keep this comment\n[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "review-owner"\ntimeout = 47\n'
+        config = put(self.project, ".codex/config.toml", original)
+        self.run_ok("codex")
+        installed = config.read_bytes()
+        self.assertTrue(installed.startswith(original.encode()))
+        self.assertFalse((self.project / HOSTS["codex"]).exists())
+        parsed = tomllib.loads(installed.decode())
+        self.assertEqual(parsed["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"], 47)
+        self.assertEqual(len(parsed["hooks"]["PreToolUse"]), 2)
+        self.assertEqual(set(parsed["hooks"]), {"SessionStart", "UserPromptSubmit", "PreToolUse", "Stop"})
+        self.run_ok("codex")
+        self.assertEqual(config.read_bytes(), installed)
+        self.run_ok("codex", "--uninstall")
+        self.assertEqual(config.read_text(), original)
+        self.assertFalse((self.project / HOSTS["codex"]).exists())
+        self.run_ok("codex")
+        self.assertEqual(config.read_bytes(), installed)
+
+    def test_last_inline_owner_removal_restores_nonhook_bytes(self) -> None:
+        nonhook = 'model = "example"\n# preserve this comment\n'
+        review = '[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "review-owner"\n'
+        config = put(self.project, ".codex/config.toml", nonhook + review)
+        self.run_ok("codex")
+        installed = config.read_text()
+        self.assertTrue(installed.startswith(nonhook + review))
+        # Simulate a different native owner removing only its own exact block.
+        config.write_text(nonhook + installed[len(nonhook + review):])
+        self.run_ok("codex", "--uninstall")
+        self.assertEqual(config.read_text(), nonhook)
+        self.assertFalse((self.project / HOSTS["codex"]).exists())
+
+    def test_edited_inline_owner_block_and_competing_json_are_preserved(self) -> None:
+        config = put(self.project, ".codex/config.toml", '[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "review-owner"\n')
+        self.run_ok("codex")
+        installed = config.read_text()
+        config.write_text(installed.replace('Read|Edit|Write|MultiEdit|apply_patch|Bash|Grep|Glob', 'Bash'))
+        before = snapshot(self.project)
+        for flags in ((), ("--uninstall",)):
+            self.assertNotEqual(run_install(self.project, "codex", *flags).returncode, 0)
+            self.assertEqual(snapshot(self.project), before)
+        config.write_text(installed)
+        put(self.project, HOSTS["codex"], "{}")
+        before = snapshot(self.project)
+        self.assertNotEqual(run_install(self.project, "codex").returncode, 0)
+        self.assertEqual(snapshot(self.project), before)
 
     def test_invalid_or_inline_hook_toml_is_refused_without_changes(self) -> None:
         for content in ('[projects.\n', '[hooks]\nPreToolUse = []\n'):
