@@ -38,6 +38,7 @@ from maks.retrieval import (  # noqa: E402
     open_store,
 )
 from maks.setup import migrate_store, setup_store  # noqa: E402
+from maks.query_observation import observe_result, observed_argv, deferred_response  # noqa: E402
 
 
 def _read_hook_stdin() -> dict[str, Any]:
@@ -244,6 +245,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_gate.add_argument("--action", default=None)
     p_gate.add_argument("--target", default=None)
 
+    p_observe_query = sub.add_parser("observe-query", help="Record deferred successful retrieval from a trusted Codex PostToolUse event.")
+    add_common(p_observe_query)
+    p_observe_query.add_argument("--launcher", required=True)
+
     p_end = sub.add_parser("session-end", help="End-of-session curation check.")
     add_common(p_end)
     p_end.add_argument("--session", default=None)
@@ -295,11 +300,11 @@ def main(argv: list[str] | None = None) -> int:
         return _emit(Err("python_version", f"Python 3.12+ is required, found {sys.version.split()[0]}."))
 
     args = build_parser().parse_args(argv)
-    hook_payload = _read_hook_stdin() if args.command in {"orient", "inject", "gate", "session-end"} else {}
+    hook_payload = _read_hook_stdin() if args.command in {"orient", "inject", "gate", "session-end", "observe-query"} else {}
     raw_project = args.project
     if raw_project == "." and isinstance(hook_payload.get("cwd"), str) and hook_payload["cwd"].strip():
         raw_project = hook_payload["cwd"].strip()
-    project = _find_project_root(Path(raw_project)) if args.command in {"orient", "inject", "gate", "session-end"} else Path(raw_project).resolve()
+    project = _find_project_root(Path(raw_project)) if args.command in {"orient", "inject", "gate", "session-end", "observe-query"} else Path(raw_project).resolve()
 
     match args.command:
         case "check-locator":
@@ -332,6 +337,34 @@ def main(argv: list[str] | None = None) -> int:
             action = args.action or str(hook_payload.get("tool_name") or "read")
             target = args.target if args.target is not None else _extract_target_from_hook(hook_payload)
             return _emit(cmd_gate(project, store_root, session_id=sid, action=action, target=target))
+        case "observe-query":
+            # Only the host event is authoritative for session and execution.
+            # The configured launcher pins the only shell command we accept.
+            sid = _extract_session_from_hook(hook_payload)
+            cwd = hook_payload.get("cwd")
+            if hook_payload.get("hook_event_name") != "PostToolUse" or hook_payload.get("tool_name") != "Bash" or not sid or not isinstance(cwd, str) or not Path(cwd).is_absolute():
+                return 0
+            launcher = Path(args.launcher)
+            if not launcher.is_absolute() or not launcher.resolve().is_relative_to(project) or not launcher.is_file():
+                return 0
+            argv = observed_argv(_extract_target_from_hook(hook_payload), Path(cwd), launcher)
+            outcome = deferred_response(hook_payload.get("tool_response"))
+            if argv is None or outcome is None:
+                return 0
+            try:
+                query = build_parser().parse_args(argv)
+            except SystemExit:
+                return 0
+            if (Path(cwd) / query.project).resolve() != project or query.session not in (sid, "default"):
+                return 0
+            resolved_store = _resolve_store(project, query.root)
+            if isinstance(resolved_store, Err):
+                return 0
+            if query.command == "find" and outcome.get("query") == query.terms and isinstance(outcome.get("hits"), list):
+                record_observed_query(project, sid, command="find", terms=query.terms, hit_count=len(outcome["hits"]))
+            elif query.command == "fetch" and outcome.get("id") == query.unit_id and isinstance(outcome.get("content"), str):
+                record_observed_query(project, sid, command="fetch", unit_id=query.unit_id, hit_count=1)
+            return 0
         case "session-end":
             resolved = _resolve_store(project, args.root)
             store_root = resolved.value if isinstance(resolved, Ok) else None
@@ -348,14 +381,10 @@ def main(argv: list[str] | None = None) -> int:
             return _emit(cmd_catalog(store_root, path_prefix=args.path_prefix, unit_type=args.unit_type, updated_after=args.updated_after))
         case "find":
             res = cmd_find(store_root, args.terms, path_prefix=args.path_prefix, unit_type=args.unit_type, area=args.area, limit=args.limit, include_history=args.history)
-            if isinstance(res, Ok):
-                record_observed_query(project, args.session, command="find", terms=args.terms, hit_count=len(res.value["hits"]))
-            return _emit(res)
+            return _emit(observe_result(project, args.session, res, command="find", terms=args.terms, hit_count=len(res.value["hits"]) if isinstance(res, Ok) else 0))
         case "fetch":
             res = cmd_fetch(store_root, args.unit_id, anchor=args.anchor, start_line=args.start_line, end_line=args.end_line, max_tokens=args.max_tokens, include_history=args.history)
-            if isinstance(res, Ok):
-                record_observed_query(project, args.session, command="fetch", unit_id=args.unit_id, hit_count=1)
-            return _emit(res)
+            return _emit(observe_result(project, args.session, res, command="fetch", unit_id=args.unit_id, hit_count=1))
         case "glossary":
             return _emit(cmd_glossary(store_root, term=args.term))
         case "curate-glossary":

@@ -254,7 +254,7 @@ class HooksOnlyTest(unittest.TestCase):
         parsed = tomllib.loads(installed.decode())
         self.assertEqual(parsed["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"], 47)
         self.assertEqual(len(parsed["hooks"]["PreToolUse"]), 2)
-        self.assertEqual(set(parsed["hooks"]), {"SessionStart", "UserPromptSubmit", "PreToolUse", "Stop"})
+        self.assertEqual(set(parsed["hooks"]), {"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"})
         self.run_ok("codex")
         self.assertEqual(config.read_bytes(), installed)
         self.run_ok("codex", "--uninstall")
@@ -262,6 +262,21 @@ class HooksOnlyTest(unittest.TestCase):
         self.assertFalse((self.project / HOSTS["codex"]).exists())
         self.run_ok("codex")
         self.assertEqual(config.read_bytes(), installed)
+
+    def test_codex_observer_upgrades_exact_old_inline_block_without_touching_other_hooks(self) -> None:
+        original = 'model = "example"\n[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "review-owner"\n'
+        config = put(self.project, ".codex/config.toml", original)
+        self.run_ok("codex")
+        installed = config.read_text()
+        start = installed.index('[[hooks.PostToolUse]]')
+        stop = installed.index('[[hooks.Stop]]', start)
+        config.write_text(installed[:start] + installed[stop:])
+        self.run_ok("codex")
+        self.assertEqual(config.read_text(), installed)
+        self.run_ok("codex")
+        self.assertEqual(config.read_text(), installed)
+        self.run_ok("codex", "--uninstall")
+        self.assertEqual(config.read_text(), original)
 
     def test_last_inline_owner_removal_restores_nonhook_bytes(self) -> None:
         nonhook = 'model = "example"\n# preserve this comment\n'

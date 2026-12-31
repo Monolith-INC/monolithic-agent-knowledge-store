@@ -137,7 +137,7 @@ def is_maks_entry(entry: object) -> bool:
     except (ValueError, TypeError):
         return False
     return (len(parts) >= 2 and (parts[0] == str(launcher_path) or (not launcher and (parts[0] == marker or parts[0].endswith("/" + marker))))
-            and parts[1:] in (["orient"], ["inject"], ["gate"], ["gate", "--action", "shell"], ["session-end"]))
+            and parts[1:] in (["orient"], ["inject"], ["gate"], ["gate", "--action", "shell"], ["session-end"], ["observe-query", "--launcher", str(launcher_path)]))
 
 def filter_entry(entry: dict) -> dict | None:
     if "hooks" not in entry:
@@ -213,21 +213,23 @@ def save_json(path: Path, data: dict) -> None:
     finally:
         tmp.unlink(missing_ok=True)
 
-def claude_like_events(include_stop: bool) -> dict:
+def claude_like_events(include_stop: bool, include_observer: bool = False) -> dict:
     events = {
         "SessionStart": {"matcher": "", "hooks": [{"type": "command", "command": f"{cmd_bin} orient"}]},
         "UserPromptSubmit": {"matcher": "", "hooks": [{"type": "command", "command": f"{cmd_bin} inject"}]},
         "PreToolUse": {"matcher": "Read|Edit|Write|MultiEdit|apply_patch|Bash|Grep|Glob", "hooks": [{"type": "command", "command": f"{cmd_bin} gate"}]},
     }
+    if include_observer:
+        events["PostToolUse"] = {"matcher": "^Bash$", "hooks": [{"type": "command", "command": f"{cmd_bin} observe-query --launcher {cmd_bin}"}]}
     if include_stop:
         events["Stop"] = {"matcher": "", "hooks": [{"type": "command", "command": f"{cmd_bin} session-end"}]}
     return events
 
-def update_claude_like(path: Path, include_stop: bool) -> None:
+def update_claude_like(path: Path, include_stop: bool, include_observer: bool = False) -> None:
     data = load_json(path)
     original = copy.deepcopy(data)
     hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
-    for ev, spec in claude_like_events(include_stop).items():
+    for ev, spec in claude_like_events(include_stop, include_observer).items():
         entries = hooks.get(ev, [])
         current = []
         inserted = False
@@ -268,36 +270,42 @@ def update_inline_codex(path: Path, include_stop: bool) -> None:
         for groups in hooks.values()
     ):
         raise ValueError(f"Invalid inline hooks in {path}; preserve and reconcile")
-    events = claude_like_events(include_stop)
+    events = claude_like_events(include_stop, include_observer=True)
+    legacy_events = claude_like_events(include_stop)
     quote = lambda value: json.dumps(value, ensure_ascii=False)
     begin = "\n# BEGIN MAKS managed hooks\n"
     end = "# END MAKS managed hooks\n"
-    block = begin + "".join(
+    make_block = lambda selected: begin + "".join(
         f"[[hooks.{event}]]\nmatcher = {quote(spec['matcher'])}\n[[hooks.{event}.hooks]]\ntype = \"command\"\ncommand = {quote(spec['hooks'][0]['command'])}\n"
-        for event, spec in events.items()
+        for event, spec in selected.items()
     ) + end
+    block = make_block(events)
+    legacy_block = make_block(legacy_events)
     marker_present = "BEGIN MAKS managed hooks" in text or "END MAKS managed hooks" in text
-    marked = text.count(block) == 1 and text.count("BEGIN MAKS managed hooks") == 1 and text.count("END MAKS managed hooks") == 1
+    marked = (text.count(block) == 1 or text.count(legacy_block) == 1) and text.count("BEGIN MAKS managed hooks") == 1 and text.count("END MAKS managed hooks") == 1
+    recorded = legacy_events if marked and text.count(legacy_block) == 1 else events
+    recorded_block = make_block(recorded)
     owned = [(event, group) for event, entries in hooks.items() for group in entries
              if is_maks_entry(group) or any(is_maks_entry(item) for item in group.get("hooks", []))]
-    expected_owned = [(event, spec) for event, spec in events.items()]
+    expected_owned = [(event, spec) for event, spec in recorded.items()]
     if (marker_present and not marked) or (marked and (len(owned) != len(expected_owned) or any(owned.count(item) != 1 for item in expected_owned))) or (not marked and owned):
         raise ValueError(f"Unproven or edited MAKS inline hook in {path}; preserve and reconcile")
     installing = mode in ("install", "check-install")
-    if installing == marked:
+    if installing and marked and recorded == events or not installing and not marked:
         return
     expected = copy.deepcopy(parsed)
     desired = expected["hooks"]
-    if installing:
-        for event, spec in events.items():
-            desired.setdefault(event, []).append(spec)
-        candidate = text + block
-    else:
-        for event, spec in events.items():
+    if marked:
+        for event, spec in recorded.items():
             desired[event].remove(spec)
             if not desired[event]:
                 del desired[event]
-        candidate = text.replace(block, "", 1)
+    if installing:
+        for event, spec in events.items():
+            desired.setdefault(event, []).append(spec)
+        candidate = text.replace(recorded_block, block, 1) if marked else text + block
+    else:
+        candidate = text.replace(recorded_block, "", 1)
     try:
         parsed_candidate = tomllib.loads(candidate)
         # When the final managed group is removed, an empty hook registry and
@@ -400,7 +408,7 @@ try:
             if not mode.startswith("check"):
                 update_inline_codex(toml_path, include_stop=True)
         else:
-            update_claude_like(dest / ".codex" / "hooks.json", include_stop=hooks_only == "true")
+            update_claude_like(dest / ".codex" / "hooks.json", include_stop=hooks_only == "true", include_observer=True)
     if target in ("cursor", "all-agents"):
         update_cursor(dest / ".cursor" / "hooks.json")
 except (OSError, UnicodeError, ValueError) as error:
